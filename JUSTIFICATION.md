@@ -1,0 +1,20 @@
+# Architectural Justification: Scenario B (Weekly Churn Predictions)
+
+## 1. Serving Pattern: Batch Processing
+For this system, **Batch Processing** is the optimal serving pattern. The scenario explicitly states that the sales team requires a ranked list "delivered every Monday morning" and that the "underlying score only needs to refresh weekly." 
+
+Unlike fraud detection, B2B churn is a slowly evolving state. A customer's likelihood to churn does not change second-by-second; it degrades over weeks of low engagement or unresolved support issues. Therefore, deploying a high-availability online endpoint or a complex event-driven streaming architecture would introduce unnecessary infrastructure overhead and cost. By scheduling a batch job to run late Sunday night, we can asynchronously score all 120,000 accounts, push the results to the CRM via bulk API, and have the dashboard fully populated before the sales team logs in on Monday.
+
+## 2. Inference Location: Cloud
+Inference will run entirely in the **Cloud**, specifically leveraging centralized serverless compute (e.g., AWS Batch, Google Cloud Run jobs) adjacent to the cloud data warehouse.
+
+Edge or hybrid inference is actively counterproductive here. Edge inference is utilized when ultra-low latency is required, when network connectivity is intermittent, or when strict device-level data privacy is mandated. None of these apply. Generating a highly accurate B2B churn score requires heavily aggregated, cross-platform historical features (e.g., comparing billing history in Stripe with app usage logs and Zendesk ticket sentiment). Moving this massive volume of centralized, cross-relational data to an edge device for computation is impossible. Cloud-native inference allows the model to sit directly next to the multi-terabyte data warehouse, minimizing data transfer times.
+
+## 3. Optimization Targets: Cost and Throughput (Latency as Budget)
+* **Optimize for Cost:** Because inference only happens once a week, we can aggressively optimize for cloud spend. By using transient compute (like Spot Instances or serverless batch containers), the infrastructure spins up, computes 120,000 predictions, and spins down to zero. We pay only for minutes of compute time per week, avoiding the 24/7 idle costs of persistent microservices.
+* **Optimize for Throughput:** While not operating at petabyte scale, processing 120,000 accounts requires efficient bulk data reading and vectorized model scoring. We want high throughput to ensure the job finishes in minutes rather than hours, reducing compute duration and risk of timeout.
+* **Budget (Constraint): Latency:** We treat latency purely as a generous budget. Unlike a payment gateway where the p95 latency budget is 80 ms, our latency budget spans the entire weekend (approximately 48 hours). As long as the end-to-end extraction, scoring, and CRM write operations complete before 8:00 AM Monday, individual prediction latency (e.g., 50 milliseconds vs. 5 seconds per account) is completely irrelevant.
+
+## 4. Fallback Mechanisms
+* **When the Model is Unavailable:** If the Sunday night batch job fails (e.g., due to a data warehouse outage or orchestration failure) and cannot be recovered by Monday morning, the fallback is to **serve the previous week's cached scores**. Because B2B churn evolves slowly, a 7-day-old score is highly likely to remain directionally accurate. A secondary fallback involves simple heuristics: automatically flagging accounts whose contract renewal is <30 days away and have active critical support tickets.
+* **When the Model is Wrong:** False positives (flagging a healthy account as high risk) result in unnecessary outreach, which is a low-cost penalty. False negatives (missing a churner) are costly. To mitigate this, Customer Success Managers (CSMs) have a "Manual Override" button in the CRM to adjust an account's health status based on qualitative human conversations. The system monitors these manual overrides as immediate "correction signals," feeding them back into the data warehouse to penalize the model during the next weekly retraining cycle.
